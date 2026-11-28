@@ -7,8 +7,8 @@ def compile_feeders(supplies, step=15):
     return {(row.circuit, start): row.kw for row in supplies
             for start in range((row.span.start+step-1)//step*step, row.span.stop-step+1, step)}
 
-def allocate(requests, supplies, count):
-    return plan_shift(requests, compile_feeders(supplies), count)
+def allocate(requests, supplies, count, site_kw=None):
+    return plan_shift(requests, compile_feeders(supplies), count, site_kw=site_kw)
 
 def slot_evidence(plan: ShiftPlan) -> list[dict]:
     return [{"duty": row.duty, "bay": row.bay, "coach": row.coach, "feed": row.circuit,

@@ -13,6 +13,9 @@ from .dispatch_recheck.energy_receipts import compare_receipts, metered
 from .dispatch_recheck.circuit_incidents import load_events, non_callable, quarter_metrics, event_evidence
 from .depot_allocation.battery_gate import fleet_energy_protection
 from .depot_allocation.service import plan_shift
+from .depot_allocation.site_ceiling import (
+    DEFAULT_SITE_TIERS, choose_site_ceiling, replay_groups, site_report,
+)
 
 from .terminal_arrivals.service import post_arrivals, register_evidence
 from .traction_history.service import prepare_history, history_evidence
@@ -80,16 +83,25 @@ def run(capacity: int | None = None) -> dict:
     battery_report = fleet_energy_protection(logged.valid, battery_windows, by_duty, grid)
     plan = allocate(requests, feeds, cap)
     feeder_limits = compile_feeders(feeds)
+    # 峰段全场上限：按完结小时留出回放，选整组通过率达到现行覆盖率的最低档。
+    groups = replay_groups(model, history, grid["at"])
+    ceiling = choose_site_ceiling(requests, feeder_limits, cap, plan, groups,
+                                  quality.cover_share, grid.get("site_tiers", DEFAULT_SITE_TIERS))
+    if ceiling.selected:
+        plan = allocate(requests, feeds, cap, site_kw=ceiling.tier_kw)
     incidents = read("grid_breaker_notices.json")
     currently_known = load_events(incidents["events"], grid["at"])
     outage_constrained, outages = non_callable(feeder_limits, currently_known)
-    interrupted = plan_shift(requests, outage_constrained, cap)
+    interrupted = plan_shift(requests, outage_constrained, cap, site_kw=ceiling.tier_kw)
     stress_load = quarter_metrics(incidents["readings"], 15, 110)
     emergency_evidence = event_evidence(currently_known)
     emergency_evidence.append({"interruption_scheduled":sum(row.state=="安排充电" for row in interrupted.orders),
                                "baseline_qtr_energy":float(plan.released),"interruption_qtr_energy":float(interrupted.released)})
     peak_comparison = compare_peak_limit(requests, feeder_limits, cap, plan, (45, 65, 85))
     load_by_grid = feeder_delivery(plan.cells, feeder_limits)
+    site_rows = site_report(plan.cells, {start for _, start in feeder_limits if start >= grid["at"]},
+                            ceiling.tier_kw)
+    site_evidence = ceiling.replay_evidence() + site_rows
     reserve_clock = {name: minute-grid["reserve_minutes"] for name,minute in departures.items()}
     margins = overdue_chargers(plan, reserve_clock, grid["at"])
     telemetry = compare_receipts(plan, metered(read("verified_pile_receipts.json")))
@@ -127,8 +139,8 @@ def run(capacity: int | None = None) -> dict:
             {"title":"电量回归","summary":f"留出平均绝对偏差 {quality.mean_abs_kwh} kWh",
              "records": estimates+residuals+stress+list(battery_report.values())},
             {"title":"插枪窗口","summary":f"{len(plugs)} 个枪位，含报停及无障碍约束","records":line_choices+feeder_stats+outages},
-            {"title":"峰段分派","summary":f"配额 {cap} 辆，排定 {len(plan.cells)} 个枪位时间格",
-             "records":slot_evidence(plan)+peak_comparison+load_by_grid+stress_load},
+            {"title":"峰段分派","summary":f"配额 {cap} 辆，全场上限 {ceiling.tier_kw or '未签发'} kW，排定 {len(plan.cells)} 个枪位时间格",
+             "records":slot_evidence(plan)+site_evidence+peak_comparison+load_by_grid+stress_load},
             {"title":"交班验算","summary":"馈线和整备时钟核验通过" if validation.ready else "发现交班冲突",
              "records":review_evidence(validation)+margins+telemetry+emergency_evidence},
         ],

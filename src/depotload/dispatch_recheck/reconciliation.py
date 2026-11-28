@@ -5,6 +5,7 @@ from decimal import Decimal
 from dataclasses import asdict
 
 from ..depot_allocation.contracts import ShiftPlan
+from ..depot_allocation.site_ceiling import ceiling_kw, compared_peak, site_demand
 from .contracts import GateIssue, Handover, Issue, RiskMetrics
 
 
@@ -12,7 +13,9 @@ def signature(plan, duty_departures, feed_kw, buffer_minutes, config_digest) -> 
     grid = [(feed, minute, str(value)) for (feed,minute),value in sorted(feed_kw.items())]
     cells = [asdict(cell) for cell in sorted(plan.cells, key=lambda part: (part.start,part.duty,part.bay))]
     orders = [asdict(row) for row in sorted(plan.orders, key=lambda row: row.duty)]
-    document = [config_digest, buffer_minutes, sorted(duty_departures.items()), grid, cells, orders, plan.released]
+    site = None if plan.site_limit is None else str(plan.site_limit)
+    document = [config_digest, buffer_minutes, sorted(duty_departures.items()), grid, cells, orders,
+                plan.released, site]
     payload = json.dumps(document, ensure_ascii=False, default=str, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -46,6 +49,13 @@ def audit_plan(plan: ShiftPlan, duty_departures, feed_kw, buffer_minutes: int,
         applied = Decimal(str(feed_kw.get((circuit, start), 0)))
         if load[circuit,start] > applied:
             problems.append(Issue(GateIssue.GRID_OVERLOAD, (circuit,str(start)), str(load[circuit,start])))
+    if plan.site_limit is not None:
+        ceiling = ceiling_kw(float(plan.site_limit))
+        for minute, demand in sorted(site_demand(plan.cells).items()):
+            # 向上取整后再比较：分位舍入不能让略超上限的时段蒙混过关。
+            peak = compared_peak(demand)
+            if peak > ceiling:
+                problems.append(Issue(GateIssue.SITE_OVERLOAD, (str(minute),), str(peak)))
     for order in plan.orders:
         qty = totals.pop(order.duty, Decimal(0))
         if qty != order.assigned_kwh:

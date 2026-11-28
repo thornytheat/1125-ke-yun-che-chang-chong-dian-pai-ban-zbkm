@@ -57,3 +57,4 @@ class ShiftPlan:
     orders: tuple[Order, ...]
     cells: tuple[Allocation, ...]
     released: Decimal
+    site_limit: Decimal | None = None

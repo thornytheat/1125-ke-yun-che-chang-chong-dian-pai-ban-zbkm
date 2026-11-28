@@ -20,13 +20,16 @@ def next_state(request: ChargeRequest, group_limit: bool) -> tuple[str, str]:
 
 
 def plan_shift(requests, feed_kw: dict[tuple[str,int], float], limit: int,
-               selected_kw: float = 150) -> ShiftPlan:
+               selected_kw: float = 150, site_kw: float | None = None) -> ShiftPlan:
     if limit < 0 or not isfinite(selected_kw) or selected_kw < 0:
         raise ValueError("本班容量配额无效")
+    if site_kw is not None and (not isfinite(site_kw) or site_kw <= 0):
+        raise ValueError("全场功率上限无效")
     input_rows = sorted(requests, key=lambda bus: (bus.departure, not bus.accessible, -bus.needed, bus.duty))
     if len({row.duty for row in input_rows}) != len(input_rows):
         raise ValueError("同一车次不可重复提交")
     grid = defaultdict(Decimal)
+    site = defaultdict(Decimal)
     occupied = set()
     occupied_coach = set()
     cells = []
@@ -55,6 +58,8 @@ def plan_shift(requests, feed_kw: dict[tuple[str,int], float], limit: int,
             configured = min(feed_kw.get(circuit, 0), selected_kw)
             hr = Decimal(slot.span.minutes) / 60
             headroom = (Decimal(str(configured)) * hr) - grid[circuit]
+            if site_kw is not None:
+                headroom = min(headroom, (Decimal(str(site_kw)) * hr) - site[k])
             usable = min(headroom, Decimal(str(slot.input_kw)) * hr, current)
             delivered = usable.quantize(CENT, rounding=ROUND_FLOOR)
             if delivered <= 0:
@@ -74,8 +79,10 @@ def plan_shift(requests, feed_kw: dict[tuple[str,int], float], limit: int,
             occupied.add((fixed.bay, fixed.start))
             occupied_coach.add((fixed.coach, fixed.start))
             grid[(fixed.circuit, fixed.start)] += fixed.kwh
+            site[fixed.start] += fixed.kwh
         assigned += 1
         results.append(Order(request.duty, "安排充电", needed, needed, tuple(sorted(reasons))))
         cells.extend(tentative)
     released = sum((cell.kwh for cell in cells), Decimal(0))
-    return ShiftPlan(tuple(results), tuple(cells), released)
+    return ShiftPlan(tuple(results), tuple(cells), released,
+                     None if site_kw is None else Decimal(str(site_kw)))
